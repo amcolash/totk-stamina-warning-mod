@@ -8,8 +8,8 @@ static constexpr uint32_t  kExpectedOriginalWord = 0xbd53ee80;
 static constexpr uintptr_t kGaugeHookSiteOffset  = 0x00ba78a8; // ldr x0, [x20, #0x28] (right after Pa_StaminaGauge_00::init)
 static constexpr uint32_t  kExpectedGaugeWord    = 0xf9401680;
 
-static constexpr uintptr_t kCalcExitHookOffset   = 0x021297dc; // ldp d9, d8, [sp, #0x28] (common exit of Pa_StaminaGauge_00::calc)
-static constexpr uint32_t  kExpectedCalcExitWord = 0x6d42a3e9;
+static constexpr uintptr_t kCalcMtxHookOffset    = 0x00026a6c; // ldr x0, [x21, #0x18] (eui::Layout::CalculateMtx, after Animate, before root->Calculate)
+static constexpr uint32_t  kExpectedCalcMtxWord  = 0xf9400ea0;
 
 static constexpr uintptr_t kStartSoundGlobalOff  = 0x029192c8; // global startSound(SafeString*) -> x8 SoundHandle
 static constexpr uintptr_t kRumbleInstanceOff    = 0x03adc678; // RumbleModule* sInstance
@@ -30,8 +30,10 @@ static constexpr uintptr_t kPaneChildListOff     = 0x0020;     // intrusive list
 static constexpr uintptr_t kPaneScaleXOff        = 0x0048;     // default float scale.x (y at +4)
 static constexpr uintptr_t kPaneGetMatCntVtblOff = 0x0050;     // virtual uint8_t Pane::GetMaterialCount()
 static constexpr uintptr_t kPaneGetMatVtblOff    = 0x0058;     // virtual Material* Pane::GetMaterial(int idx)
+static constexpr uintptr_t kMatBlackColorOff     = 0x0008;     // uint32_t RGBA8888 when (mat+0x49 & 0x20) == 0
 static constexpr uintptr_t kMatWhiteColorOff     = 0x000c;     // uint32_t RGBA8888 when (mat+0x49 & 0x20) == 0
-static constexpr uintptr_t kMatExtColorsPtrOff   = 0x0008;     // float[8]* when (mat+0x49 & 0x20) != 0 (white at +0x10)
+static constexpr uintptr_t kMatExtColorsPtrOff   = 0x0008;     // float[8]* when (mat+0x49 & 0x20) != 0 (black at +0x00, white at +0x10)
+static constexpr uintptr_t kMatNamePtrOff        = 0x0028;     // const char* Material::mName (verified in Pane::FindMaterialByName @ 0x10d7088)
 static constexpr uintptr_t kMatFlagsOff          = 0x0049;     // bit 5 (0x20): extended float colors
 
 // Bright warning yellow (RGBA8888 little-endian: R=255, G=230, B=40; alpha preserved)
@@ -77,11 +79,13 @@ namespace nn::fs {
 }
 
 // ---- Saved Material state for clean restore after yellow pulse ----
-static constexpr int kMaxSavedMats = 24;
+static constexpr int kMaxSavedMats = 8;
 struct SavedMaterial {
     uintptr_t mat;
     bool      is_ext;
-    uint32_t  rgba;
+    uint32_t  black_rgba;
+    uint32_t  white_rgba;
+    float     ext_black[4];
     float     ext_white[4];
 };
 
@@ -256,7 +260,15 @@ static inline uint64_t CallVTableRet1(uintptr_t obj, uintptr_t vtbl_off, uint64_
     return x0;
 }
 
-static void CollectMaterials(uintptr_t pane, int depth) {
+static inline bool StartsWith(const char* s, const char* prefix) {
+    if (!s) return false;
+    while (*prefix) {
+        if (*s++ != *prefix++) return false;
+    }
+    return true;
+}
+
+static void CollectGaugeMainMaterials(uintptr_t pane, int depth) {
     if (!pane || depth > 8 || g_saved_mat_count >= kMaxSavedMats) {
         return;
     }
@@ -265,6 +277,10 @@ static void CollectMaterials(uintptr_t pane, int depth) {
     for (uint64_t i = 0; i < mat_cnt && g_saved_mat_count < kMaxSavedMats; ++i) {
         uintptr_t mat = static_cast<uintptr_t>(CallVTableRet1(pane, kPaneGetMatVtblOff, i));
         if (!mat) continue;
+
+        // Only target the green stamina ring wheels (P_GaugeMain_00..02), leaving P_BaseGauge untouched
+        const char* mname = *reinterpret_cast<const char* const*>(mat + kMatNamePtrOff);
+        if (!StartsWith(mname, "P_GaugeMain_")) continue;
 
         bool dup = false;
         for (int j = 0; j < g_saved_mat_count; ++j) {
@@ -279,16 +295,18 @@ static void CollectMaterials(uintptr_t pane, int depth) {
         if (sm.is_ext) {
             uintptr_t ext = *reinterpret_cast<const uintptr_t*>(mat + kMatExtColorsPtrOff);
             if (ext) {
+                const float* b = reinterpret_cast<const float*>(ext + 0x00);
                 const float* w = reinterpret_cast<const float*>(ext + 0x10);
-                sm.ext_white[0] = w[0];
-                sm.ext_white[1] = w[1];
-                sm.ext_white[2] = w[2];
-                sm.ext_white[3] = w[3];
+                for (int c = 0; c < 4; ++c) {
+                    sm.ext_black[c] = b[c];
+                    sm.ext_white[c] = w[c];
+                }
             } else {
                 --g_saved_mat_count;
             }
         } else {
-            sm.rgba = *reinterpret_cast<const uint32_t*>(mat + kMatWhiteColorOff);
+            sm.black_rgba = *reinterpret_cast<const uint32_t*>(mat + kMatBlackColorOff);
+            sm.white_rgba = *reinterpret_cast<const uint32_t*>(mat + kMatWhiteColorOff);
         }
     }
 
@@ -296,7 +314,7 @@ static void CollectMaterials(uintptr_t pane, int depth) {
     uintptr_t node = *reinterpret_cast<const uintptr_t*>(pane + kPaneChildListOff + 8);
     for (int guard = 0; node && node != sentinel && guard < 64; ++guard) {
         uintptr_t child = node - 0x08;
-        CollectMaterials(child, depth + 1);
+        CollectGaugeMainMaterials(child, depth + 1);
         node = *reinterpret_cast<const uintptr_t*>(node + 0x08);
     }
 }
@@ -307,15 +325,16 @@ static inline void ApplyYellowToSavedMaterials() {
         if (sm.is_ext) {
             uintptr_t ext = *reinterpret_cast<const uintptr_t*>(sm.mat + kMatExtColorsPtrOff);
             if (ext) {
+                float* b = reinterpret_cast<float*>(ext + 0x00);
                 float* w = reinterpret_cast<float*>(ext + 0x10);
-                w[0] = 1.0f;
-                w[1] = 0.90f;
-                w[2] = 0.16f;
-                w[3] = sm.ext_white[3];
+                b[0] = 1.0f; b[1] = 0.90f; b[2] = 0.16f;
+                w[0] = 1.0f; w[1] = 0.90f; w[2] = 0.16f;
             }
         } else {
-            uint32_t cur = *reinterpret_cast<const uint32_t*>(sm.mat + kMatWhiteColorOff);
-            *reinterpret_cast<uint32_t*>(sm.mat + kMatWhiteColorOff) = (cur & 0xFF000000u) | kYellowRGB;
+            uint32_t cur_b = *reinterpret_cast<const uint32_t*>(sm.mat + kMatBlackColorOff);
+            uint32_t cur_w = *reinterpret_cast<const uint32_t*>(sm.mat + kMatWhiteColorOff);
+            *reinterpret_cast<uint32_t*>(sm.mat + kMatBlackColorOff) = (cur_b & 0xFF000000u) | kYellowRGB;
+            *reinterpret_cast<uint32_t*>(sm.mat + kMatWhiteColorOff) = (cur_w & 0xFF000000u) | kYellowRGB;
         }
     }
 }
@@ -326,14 +345,16 @@ static inline void RestoreSavedMaterials() {
         if (sm.is_ext) {
             uintptr_t ext = *reinterpret_cast<const uintptr_t*>(sm.mat + kMatExtColorsPtrOff);
             if (ext) {
+                float* b = reinterpret_cast<float*>(ext + 0x00);
                 float* w = reinterpret_cast<float*>(ext + 0x10);
-                w[0] = sm.ext_white[0];
-                w[1] = sm.ext_white[1];
-                w[2] = sm.ext_white[2];
-                w[3] = sm.ext_white[3];
+                for (int c = 0; c < 4; ++c) {
+                    b[c] = sm.ext_black[c];
+                    w[c] = sm.ext_white[c];
+                }
             }
         } else {
-            *reinterpret_cast<uint32_t*>(sm.mat + kMatWhiteColorOff) = sm.rgba;
+            *reinterpret_cast<uint32_t*>(sm.mat + kMatBlackColorOff) = sm.black_rgba;
+            *reinterpret_cast<uint32_t*>(sm.mat + kMatWhiteColorOff) = sm.white_rgba;
         }
     }
     g_mat_saved = false;
@@ -367,26 +388,20 @@ static inline void UpdateStaminaVisuals() {
     }
 }
 
-extern "C" void ApplyMaterialTintCallback(InlineFloatCtx* ctx) {
-    uintptr_t gauge = static_cast<uintptr_t>(ctx->x[19]);
-    if (!gauge) {
+extern "C" void ApplyMaterialTintCallback(InlineFloatCtx*) {
+    if (g_pulse_frames <= 0) {
+        if (g_mat_saved) {
+            RestoreSavedMaterials();
+        }
         return;
     }
-    if (g_pulse_frames > 0) {
-        if (!g_mat_saved) {
-            uintptr_t layout = *reinterpret_cast<const uintptr_t*>(gauge + kGaugeLayoutOff);
-            uintptr_t root   = layout ? *reinterpret_cast<const uintptr_t*>(layout + kLayoutRootPaneOff) : 0;
-            if (root) {
-                g_saved_mat_count = 0;
-                CollectMaterials(root, 0);
-                g_mat_saved = (g_saved_mat_count > 0);
-            }
-        }
-        if (g_mat_saved) {
-            ApplyYellowToSavedMaterials();
-        }
-    } else if (g_mat_saved) {
-        RestoreSavedMaterials();
+    if (!g_mat_saved && g_stamina_pane) {
+        g_saved_mat_count = 0;
+        CollectGaugeMainMaterials(g_stamina_pane, 0);
+        g_mat_saved = (g_saved_mat_count > 0);
+    }
+    if (g_mat_saved) {
+        ApplyYellowToSavedMaterials();
     }
 }
 
@@ -701,11 +716,11 @@ extern "C" void stamina_warning_init() {
                                reinterpret_cast<uintptr_t>(&CaptureStaminaGaugeCallback));
     }
 
-    // Hook 2: Patch Pa_StaminaGauge_00 child Material white colors to yellow on UI thread at calc exit
-    bool install_calc_exit = (*reinterpret_cast<const uint32_t*>(main_base + kCalcExitHookOffset) == kExpectedCalcExitWord);
-    uintptr_t site2 = main_base + kCalcExitHookOffset;
-    if (install_calc_exit) {
-        WriteStubAndTrampoline(pool_rw, pool_rx, 32, site2, kExpectedCalcExitWord,
+    // Hook 2: Patch P_GaugeMain_00..02 Material Black+White colors to yellow in Layout::CalculateMtx (after Animate, before GPU upload)
+    bool install_calc_mtx = (*reinterpret_cast<const uint32_t*>(main_base + kCalcMtxHookOffset) == kExpectedCalcMtxWord);
+    uintptr_t site2 = main_base + kCalcMtxHookOffset;
+    if (install_calc_mtx) {
+        WriteStubAndTrampoline(pool_rw, pool_rx, 32, site2, kExpectedCalcMtxWord,
                                reinterpret_cast<uintptr_t>(&ApplyMaterialTintCallback));
     }
 
@@ -715,7 +730,7 @@ extern "C" void stamina_warning_init() {
     if (install_gauge_hook) {
         PatchSite(proc_handle, site1, pool_rx + 16 * 4);
     }
-    if (install_calc_exit) {
+    if (install_calc_mtx) {
         PatchSite(proc_handle, site2, pool_rx + 32 * 4);
     }
 }
