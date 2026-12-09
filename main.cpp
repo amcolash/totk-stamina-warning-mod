@@ -3,16 +3,13 @@
 
 // ---- TotK 1.4.3 main offsets (verified in-game) ----
 static constexpr uintptr_t kHookSiteOffset       = 0x004ccbc0; // ldr s0, [x20, #0x13ec]
-static constexpr uint32_t  kExpectedOriginalWord = 0xbd53ee80; // ldr s0, [x20, #0x13ec]
+static constexpr uint32_t  kExpectedOriginalWord = 0xbd53ee80;
 
 static constexpr uintptr_t kGaugeHookSiteOffset  = 0x00ba78a8; // ldr x0, [x20, #0x28] (right after Pa_StaminaGauge_00::init)
-static constexpr uint32_t  kExpectedGaugeWord    = 0xf9401680; // ldr x0, [x20, #0x28]
+static constexpr uint32_t  kExpectedGaugeWord    = 0xf9401680;
 
-static constexpr uintptr_t kTintHook1Offset      = 0x0212a20c; // ldp d9, d8, [sp, #0x20] (after ChargeColor reset)
-static constexpr uint32_t  kExpectedTint1Word    = 0x6d4223e9;
-
-static constexpr uintptr_t kTintHook2Offset      = 0x0212a434; // ldp d9, d8, [sp, #0x38] (after ChargeColor reset)
-static constexpr uint32_t  kExpectedTint2Word    = 0x6d43a3e9;
+static constexpr uintptr_t kCalcExitHookOffset   = 0x021297dc; // ldp d9, d8, [sp, #0x28] (common exit of Pa_StaminaGauge_00::calc)
+static constexpr uint32_t  kExpectedCalcExitWord = 0x6d42a3e9;
 
 static constexpr uintptr_t kStartSoundGlobalOff  = 0x029192c8; // global startSound(SafeString*) -> x8 SoundHandle
 static constexpr uintptr_t kRumbleInstanceOff    = 0x03adc678; // RumbleModule* sInstance
@@ -25,13 +22,20 @@ static constexpr uintptr_t kOffFlagsAe8          = 0x0ae8;     // bit 4 (0x10): 
 static constexpr uintptr_t kOffStaminaNormal     = 0x13ec;     // float, 1000.0f per wheel
 static constexpr uintptr_t kOffStaminaExtra      = 0x13f0;     // float, yellow extra stamina
 
-// Pa_StaminaGauge_00 & nn::ui2d::Pane offsets
+// Pa_StaminaGauge_00 & nn::ui2d::Pane / Material offsets (verified in 1.4.3)
 static constexpr uintptr_t kHudStaminaGaugeOff   = 0x01b0;     // Pa_StaminaGauge_00*
 static constexpr uintptr_t kGaugeLayoutOff       = 0x0020;     // eui::Layout*
 static constexpr uintptr_t kLayoutRootPaneOff    = 0x0018;     // nn::ui2d::Pane*
-static constexpr uintptr_t kGaugeChargeColorOff  = 0x0060;     // eui::Animator* ("ChargeColor")
-static constexpr uintptr_t kAnimSetMaxVtblOff    = 0x00e8;     // Animator vtable: set max frame (tint ON)
+static constexpr uintptr_t kPaneChildListOff     = 0x0020;     // intrusive list sentinel (first = +0x28, next = node+0x08, pane = node-0x08)
 static constexpr uintptr_t kPaneScaleXOff        = 0x0048;     // default float scale.x (y at +4)
+static constexpr uintptr_t kPaneGetMatCntVtblOff = 0x0050;     // virtual uint8_t Pane::GetMaterialCount()
+static constexpr uintptr_t kPaneGetMatVtblOff    = 0x0058;     // virtual Material* Pane::GetMaterial(int idx)
+static constexpr uintptr_t kMatWhiteColorOff     = 0x000c;     // uint32_t RGBA8888 when (mat+0x49 & 0x20) == 0
+static constexpr uintptr_t kMatExtColorsPtrOff   = 0x0008;     // float[8]* when (mat+0x49 & 0x20) != 0 (white at +0x10)
+static constexpr uintptr_t kMatFlagsOff          = 0x0049;     // bit 5 (0x20): extended float colors
+
+// Bright warning yellow (RGBA8888 little-endian: R=255, G=230, B=40; alpha preserved)
+static constexpr uint32_t  kYellowRGB            = 0x0028E6FFu;
 
 // Default threshold (1 wheel = 1000.0f -> 1/4 = 250.0f)
 // Live-configurable via <profile>/sdcard/StaminaWarning.txt (1/8, 1/4, 3/8, 1/2, or 5..95%)
@@ -40,8 +44,8 @@ static constexpr float kResetHysteresis          = 25.0f;
 static constexpr int   kConfigPollFrames         = 120;        // re-check config every ~2s at 60 FPS
 
 // Double-beat visual pulse (~0.60s at 60 FPS):
-//   Beat 1 (frames 0..17):  1.0x -> 1.65x -> 1.0x + Large rumble + yellow tint
-//   Beat 2 (frames 18..35): 1.0x -> 1.45x -> 1.0x + Large rumble + yellow tint
+//   Beat 1 (frames 0..17):  1.0x -> 1.65x -> 1.0x + Large rumble + yellow material tint
+//   Beat 2 (frames 18..35): 1.0x -> 1.45x -> 1.0x + Large rumble + yellow material tint
 static constexpr int   kPulseBeatFrames          = 18;
 static constexpr int   kPulseTotalFrames         = kPulseBeatFrames * 2;
 static constexpr float kPulseBeat1Add            = 0.65f;
@@ -72,16 +76,28 @@ namespace nn::fs {
     void     CloseFile(FileHandle handle);
 }
 
-// ---- Runtime state (.bss) ----
-static uintptr_t g_main_base         = 0;
-static uintptr_t g_stamina_pane      = 0;
-static uintptr_t g_scale_x_off       = kPaneScaleXOff;
-static float     g_ding_threshold    = kDefaultDingThreshold;
-static bool      g_sd_mounted        = false;
-static bool      g_tried_create      = false;
-static int       g_config_countdown  = 0;
-static bool      g_dinged            = false;
-static int       g_pulse_frames      = 0;
+// ---- Saved Material state for clean restore after yellow pulse ----
+static constexpr int kMaxSavedMats = 24;
+struct SavedMaterial {
+    uintptr_t mat;
+    bool      is_ext;
+    uint32_t  rgba;
+    float     ext_white[4];
+};
+
+// ---- Runtime state (.bss / .data) ----
+static uintptr_t     g_main_base         = 0;
+static uintptr_t     g_stamina_pane      = 0;
+static uintptr_t     g_scale_x_off       = kPaneScaleXOff;
+static float         g_ding_threshold    = kDefaultDingThreshold;
+static bool          g_sd_mounted        = false;
+static bool          g_tried_create      = false;
+static int           g_config_countdown  = 0;
+static bool          g_dinged            = false;
+static int           g_pulse_frames      = 0;
+static bool          g_mat_saved         = false;
+static int           g_saved_mat_count   = 0;
+static SavedMaterial g_saved_mats[kMaxSavedMats];
 
 // ---- Horizon SVC wrappers (only ALLOWED_SVCS) ----
 struct MemoryInfo {
@@ -193,18 +209,12 @@ static inline void PlayRumble(const char* preset, float delay, float power) {
     );
 }
 
-static inline void CallVTable0(uintptr_t obj, uintptr_t vtbl_off) {
-    if (!obj) {
-        return;
-    }
+static inline uint64_t CallVTableRet0(uintptr_t obj, uintptr_t vtbl_off) {
+    if (!obj) return 0;
     uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(obj);
-    if (!vtbl) {
-        return;
-    }
+    if (!vtbl) return 0;
     uintptr_t fn_addr = *reinterpret_cast<const uintptr_t*>(vtbl + vtbl_off);
-    if (!fn_addr) {
-        return;
-    }
+    if (!fn_addr) return 0;
 
     register uint64_t x0 __asm__("x0") = obj;
     register uint64_t x9 __asm__("x9") = fn_addr;
@@ -219,6 +229,115 @@ static inline void CallVTable0(uintptr_t obj, uintptr_t vtbl_off) {
           "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
           "cc", "memory"
     );
+    return x0;
+}
+
+static inline uint64_t CallVTableRet1(uintptr_t obj, uintptr_t vtbl_off, uint64_t arg1) {
+    if (!obj) return 0;
+    uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(obj);
+    if (!vtbl) return 0;
+    uintptr_t fn_addr = *reinterpret_cast<const uintptr_t*>(vtbl + vtbl_off);
+    if (!fn_addr) return 0;
+
+    register uint64_t x0 __asm__("x0") = obj;
+    register uint64_t x1 __asm__("x1") = arg1;
+    register uint64_t x9 __asm__("x9") = fn_addr;
+    __asm__ volatile(
+        "blr %[fn]\n"
+        : "+r"(x0), "+r"(x1)
+        : [fn] "r"(x9)
+        : "x2", "x3", "x4", "x5", "x6", "x7", "x8",
+          "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+          "cc", "memory"
+    );
+    return x0;
+}
+
+static void CollectMaterials(uintptr_t pane, int depth) {
+    if (!pane || depth > 8 || g_saved_mat_count >= kMaxSavedMats) {
+        return;
+    }
+
+    uint64_t mat_cnt = CallVTableRet0(pane, kPaneGetMatCntVtblOff) & 0xFFu;
+    for (uint64_t i = 0; i < mat_cnt && g_saved_mat_count < kMaxSavedMats; ++i) {
+        uintptr_t mat = static_cast<uintptr_t>(CallVTableRet1(pane, kPaneGetMatVtblOff, i));
+        if (!mat) continue;
+
+        bool dup = false;
+        for (int j = 0; j < g_saved_mat_count; ++j) {
+            if (g_saved_mats[j].mat == mat) { dup = true; break; }
+        }
+        if (dup) continue;
+
+        SavedMaterial& sm = g_saved_mats[g_saved_mat_count++];
+        sm.mat = mat;
+        uint8_t flags = *reinterpret_cast<const uint8_t*>(mat + kMatFlagsOff);
+        sm.is_ext = (flags & 0x20u) != 0;
+        if (sm.is_ext) {
+            uintptr_t ext = *reinterpret_cast<const uintptr_t*>(mat + kMatExtColorsPtrOff);
+            if (ext) {
+                const float* w = reinterpret_cast<const float*>(ext + 0x10);
+                sm.ext_white[0] = w[0];
+                sm.ext_white[1] = w[1];
+                sm.ext_white[2] = w[2];
+                sm.ext_white[3] = w[3];
+            } else {
+                --g_saved_mat_count;
+            }
+        } else {
+            sm.rgba = *reinterpret_cast<const uint32_t*>(mat + kMatWhiteColorOff);
+        }
+    }
+
+    uintptr_t sentinel = pane + kPaneChildListOff;
+    uintptr_t node = *reinterpret_cast<const uintptr_t*>(pane + kPaneChildListOff + 8);
+    for (int guard = 0; node && node != sentinel && guard < 64; ++guard) {
+        uintptr_t child = node - 0x08;
+        CollectMaterials(child, depth + 1);
+        node = *reinterpret_cast<const uintptr_t*>(node + 0x08);
+    }
+}
+
+static inline void ApplyYellowToSavedMaterials() {
+    for (int i = 0; i < g_saved_mat_count; ++i) {
+        const SavedMaterial& sm = g_saved_mats[i];
+        if (sm.is_ext) {
+            uintptr_t ext = *reinterpret_cast<const uintptr_t*>(sm.mat + kMatExtColorsPtrOff);
+            if (ext) {
+                float* w = reinterpret_cast<float*>(ext + 0x10);
+                w[0] = 1.0f;
+                w[1] = 0.90f;
+                w[2] = 0.16f;
+                w[3] = sm.ext_white[3];
+            }
+        } else {
+            uint32_t cur = *reinterpret_cast<const uint32_t*>(sm.mat + kMatWhiteColorOff);
+            *reinterpret_cast<uint32_t*>(sm.mat + kMatWhiteColorOff) = (cur & 0xFF000000u) | kYellowRGB;
+        }
+    }
+}
+
+static inline void RestoreSavedMaterials() {
+    for (int i = 0; i < g_saved_mat_count; ++i) {
+        const SavedMaterial& sm = g_saved_mats[i];
+        if (sm.is_ext) {
+            uintptr_t ext = *reinterpret_cast<const uintptr_t*>(sm.mat + kMatExtColorsPtrOff);
+            if (ext) {
+                float* w = reinterpret_cast<float*>(ext + 0x10);
+                w[0] = sm.ext_white[0];
+                w[1] = sm.ext_white[1];
+                w[2] = sm.ext_white[2];
+                w[3] = sm.ext_white[3];
+            }
+        } else {
+            *reinterpret_cast<uint32_t*>(sm.mat + kMatWhiteColorOff) = sm.rgba;
+        }
+    }
+    g_mat_saved = false;
+    g_saved_mat_count = 0;
 }
 
 static inline void UpdateStaminaVisuals() {
@@ -248,17 +367,26 @@ static inline void UpdateStaminaVisuals() {
     }
 }
 
-extern "C" void ApplyYellowTintCallback(InlineFloatCtx* ctx) {
-    if (g_pulse_frames <= 0) {
-        return;
-    }
+extern "C" void ApplyMaterialTintCallback(InlineFloatCtx* ctx) {
     uintptr_t gauge = static_cast<uintptr_t>(ctx->x[19]);
     if (!gauge) {
         return;
     }
-    uintptr_t anim = *reinterpret_cast<const uintptr_t*>(gauge + kGaugeChargeColorOff);
-    if (anim) {
-        CallVTable0(anim, kAnimSetMaxVtblOff);
+    if (g_pulse_frames > 0) {
+        if (!g_mat_saved) {
+            uintptr_t layout = *reinterpret_cast<const uintptr_t*>(gauge + kGaugeLayoutOff);
+            uintptr_t root   = layout ? *reinterpret_cast<const uintptr_t*>(layout + kLayoutRootPaneOff) : 0;
+            if (root) {
+                g_saved_mat_count = 0;
+                CollectMaterials(root, 0);
+                g_mat_saved = (g_saved_mat_count > 0);
+            }
+        }
+        if (g_mat_saved) {
+            ApplyYellowToSavedMaterials();
+        }
+    } else if (g_mat_saved) {
+        RestoreSavedMaterials();
     }
 }
 
@@ -281,6 +409,8 @@ extern "C" void CaptureStaminaGaugeCallback(InlineFloatCtx* ctx) {
         return;
     }
     g_stamina_pane = pane;
+    g_mat_saved = false;
+    g_saved_mat_count = 0;
 
     // Auto-locate the (1.0f, 1.0f) mScale pair in nn::ui2d::Pane (+0x38..+0x54)
     uintptr_t found_off = kPaneScaleXOff;
@@ -334,45 +464,52 @@ static inline void PollConfigFile() {
     buf[bytes_read] = '\0';
 
     // Scan lines for: threshold = 1/8 | 1/4 | 3/8 | 1/2 | <percent 5..95>
+    // (also accepts a bare value like "1/2" or "50" without "threshold =")
     const char* p = buf;
     while (*p) {
         while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (!*p) break;
         if (*p == '#' || *p == ';') {
             while (*p && *p != '\n') ++p;
             continue;
         }
-        // Match "threshold"
+        const char* v = p;
         static const char kKey[] = "threshold";
         bool match = true;
         for (int i = 0; kKey[i]; ++i) {
-            if (p[i] != kKey[i]) { match = false; break; }
+            char c = v[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != kKey[i]) { match = false; break; }
         }
-        if (!match) {
-            while (*p && *p != '\n') ++p;
-            continue;
+        if (match) {
+            v += 9;
+            while (*v == ' ' || *v == '\t' || *v == '=' || *v == ':') ++v;
         }
-        p += 9;
-        while (*p == ' ' || *p == '\t' || *p == '=') ++p;
 
-        if (p[0] == '1' && p[1] == '/' && p[2] == '8') {
-            g_ding_threshold = 125.0f;
-        } else if (p[0] == '1' && p[1] == '/' && p[2] == '4') {
-            g_ding_threshold = 250.0f;
-        } else if (p[0] == '3' && p[1] == '/' && p[2] == '8') {
-            g_ding_threshold = 375.0f;
-        } else if (p[0] == '1' && p[1] == '/' && p[2] == '2') {
-            g_ding_threshold = 500.0f;
-        } else if (p[0] >= '0' && p[0] <= '9') {
+        float parsed = 0.0f;
+        if (v[0] == '1' && v[1] == '/' && v[2] == '8') {
+            parsed = 125.0f;
+        } else if (v[0] == '1' && v[1] == '/' && v[2] == '4') {
+            parsed = 250.0f;
+        } else if (v[0] == '3' && v[1] == '/' && v[2] == '8') {
+            parsed = 375.0f;
+        } else if (v[0] == '1' && v[1] == '/' && v[2] == '2') {
+            parsed = 500.0f;
+        } else if (v[0] >= '0' && v[0] <= '9') {
             int pct = 0;
-            while (*p >= '0' && *p <= '9') {
-                pct = pct * 10 + (*p - '0');
-                ++p;
+            while (*v >= '0' && *v <= '9') {
+                pct = pct * 10 + (*v - '0');
+                ++v;
             }
             if (pct >= 5 && pct <= 95) {
-                g_ding_threshold = static_cast<float>(pct) * 10.0f;
+                parsed = static_cast<float>(pct) * 10.0f;
             }
         }
-        break;
+        if (parsed > 0.0f) {
+            g_ding_threshold = parsed;
+            break;
+        }
+        while (*p && *p != '\n') ++p;
     }
 }
 
@@ -493,7 +630,7 @@ static void WriteStubAndTrampoline(
     uintptr_t callback_addr
 ) {
     uintptr_t stub_addr  = pool_rx + slot_words * 4;
-    uintptr_t tramp_addr = pool_rx + (slot_words + 6) * 4; // 6 words = 24 bytes (8-byte aligned)
+    uintptr_t tramp_addr = pool_rx + (slot_words + 6) * 4;
 
     uint32_t* stub_rw  = pool_rw + slot_words;
     uint32_t* tramp_rw = pool_rw + slot_words + 6;
@@ -556,7 +693,7 @@ extern "C" void stamina_warning_init() {
     WriteStubAndTrampoline(pool_rw, pool_rx, 0, site0, kExpectedOriginalWord,
                            reinterpret_cast<uintptr_t>(&StaminaWarningCallback));
 
-    // Hook 1: Capture Pa_StaminaGauge_00* (root pane) at main+0xba78a8
+    // Hook 1: Capture Pa_StaminaGauge_00* root pane at main+0xba78a8
     bool install_gauge_hook = (*reinterpret_cast<const uint32_t*>(main_base + kGaugeHookSiteOffset) == kExpectedGaugeWord);
     uintptr_t site1 = main_base + kGaugeHookSiteOffset;
     if (install_gauge_hook) {
@@ -564,19 +701,12 @@ extern "C" void stamina_warning_init() {
                                reinterpret_cast<uintptr_t>(&CaptureStaminaGaugeCallback));
     }
 
-    // Hook 2 & 3: Re-apply yellow ChargeColor tint on UI thread right after Pa_StaminaGauge_00::calc resets it
-    bool install_tint1 = (*reinterpret_cast<const uint32_t*>(main_base + kTintHook1Offset) == kExpectedTint1Word);
-    uintptr_t site2 = main_base + kTintHook1Offset;
-    if (install_tint1) {
-        WriteStubAndTrampoline(pool_rw, pool_rx, 32, site2, kExpectedTint1Word,
-                               reinterpret_cast<uintptr_t>(&ApplyYellowTintCallback));
-    }
-
-    bool install_tint2 = (*reinterpret_cast<const uint32_t*>(main_base + kTintHook2Offset) == kExpectedTint2Word);
-    uintptr_t site3 = main_base + kTintHook2Offset;
-    if (install_tint2) {
-        WriteStubAndTrampoline(pool_rw, pool_rx, 48, site3, kExpectedTint2Word,
-                               reinterpret_cast<uintptr_t>(&ApplyYellowTintCallback));
+    // Hook 2: Patch Pa_StaminaGauge_00 child Material white colors to yellow on UI thread at calc exit
+    bool install_calc_exit = (*reinterpret_cast<const uint32_t*>(main_base + kCalcExitHookOffset) == kExpectedCalcExitWord);
+    uintptr_t site2 = main_base + kCalcExitHookOffset;
+    if (install_calc_exit) {
+        WriteStubAndTrampoline(pool_rw, pool_rx, 32, site2, kExpectedCalcExitWord,
+                               reinterpret_cast<uintptr_t>(&ApplyMaterialTintCallback));
     }
 
     svcUnmapProcessMemory(pool_rw_u, proc_handle, pool_page, 0x1000ULL);
@@ -585,10 +715,7 @@ extern "C" void stamina_warning_init() {
     if (install_gauge_hook) {
         PatchSite(proc_handle, site1, pool_rx + 16 * 4);
     }
-    if (install_tint1) {
+    if (install_calc_exit) {
         PatchSite(proc_handle, site2, pool_rx + 32 * 4);
-    }
-    if (install_tint2) {
-        PatchSite(proc_handle, site3, pool_rx + 48 * 4);
     }
 }

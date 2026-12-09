@@ -5,7 +5,7 @@ A lightweight native `exlaunch`-compatible (`subsdk9`) code plugin mod for **The
 ## Features
 - **Audio chime:** Plays a single crisp in-game alert chime (`mc_HeartAlert_L`) when remaining stamina crosses below the configured threshold.
 - **Tactile controller rumble:** Triggers a strong double-beat controller rumble (`Large` preset).
-- **Visual stamina wheel feedback:** Pulses the stamina wheel scale (`1.65×` / `1.45×`) and briefly tints it yellow/gold via `Pa_StaminaGauge_00`'s built-in `ChargeColor` animator.
+- **Visual stamina wheel feedback:** Pulses the stamina wheel scale (`1.65×` / `1.45×`) and briefly tints its UI material yellow during the warning pulse.
 - **Unsafe states only:** Triggers while **swimming**, **paragliding / midair**, or **climbing** — stays silent while sprinting on the ground.
 - **One-shot latch:** Fires once per threshold crossing and resets cleanly once stamina recovers above `threshold + 2.5%`.
 - **Live-reloaded config:** Reads `<profile>/sdcard/StaminaWarning.txt` every ~2 seconds (auto-created on first run) so you can change the threshold while playing without restarting or recompiling.
