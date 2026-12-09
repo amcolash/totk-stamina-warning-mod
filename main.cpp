@@ -8,6 +8,12 @@ static constexpr uint32_t  kExpectedOriginalWord = 0xbd53ee80; // ldr s0, [x20, 
 static constexpr uintptr_t kGaugeHookSiteOffset  = 0x00ba78a8; // ldr x0, [x20, #0x28] (right after Pa_StaminaGauge_00::init)
 static constexpr uint32_t  kExpectedGaugeWord    = 0xf9401680; // ldr x0, [x20, #0x28]
 
+static constexpr uintptr_t kTintHook1Offset      = 0x0212a20c; // ldp d9, d8, [sp, #0x20] (after ChargeColor reset)
+static constexpr uint32_t  kExpectedTint1Word    = 0x6d4223e9;
+
+static constexpr uintptr_t kTintHook2Offset      = 0x0212a434; // ldp d9, d8, [sp, #0x38] (after ChargeColor reset)
+static constexpr uint32_t  kExpectedTint2Word    = 0x6d43a3e9;
+
 static constexpr uintptr_t kStartSoundGlobalOff  = 0x029192c8; // global startSound(SafeString*) -> x8 SoundHandle
 static constexpr uintptr_t kRumbleInstanceOff    = 0x03adc678; // RumbleModule* sInstance
 static constexpr uintptr_t kRumblePlayOff        = 0x02b6bb6c; // RumbleModule::play(this, &name, 0, -1, 1, delay, power)
@@ -25,7 +31,6 @@ static constexpr uintptr_t kGaugeLayoutOff       = 0x0020;     // eui::Layout*
 static constexpr uintptr_t kLayoutRootPaneOff    = 0x0018;     // nn::ui2d::Pane*
 static constexpr uintptr_t kGaugeChargeColorOff  = 0x0060;     // eui::Animator* ("ChargeColor")
 static constexpr uintptr_t kAnimSetMaxVtblOff    = 0x00e8;     // Animator vtable: set max frame (tint ON)
-static constexpr uintptr_t kAnimSetZeroVtblOff   = 0x00e0;     // Animator vtable: set frame 0 (tint OFF)
 static constexpr uintptr_t kPaneScaleXOff        = 0x0048;     // default float scale.x (y at +4)
 
 // Default threshold (1 wheel = 1000.0f -> 1/4 = 250.0f)
@@ -47,12 +52,8 @@ static const char kRumbleName[] = "Large";
 static const char kSdMount[]    = "stmwarn";
 static const char kConfigPath[] = "stmwarn:/StaminaWarning.txt";
 static const char kDefaultConfigText[] =
-    "# StaminaWarning configuration\n"
-    "# Changes take effect automatically in-game within ~2 seconds (no restart or recompile needed).\n"
-    "#\n"
-    "# threshold: fraction of the last stamina wheel that triggers the warning (ding + rumble + pulse).\n"
-    "# Supported presets: 1/8 (12.5%), 1/4 (25%), 3/8 (37.5%), 1/2 (50%)\n"
-    "# You can also use any integer percentage from 5 to 95 (e.g. 20 or 30).\n"
+    "# StaminaWarning config (reloaded live every ~2s)\n"
+    "# Presets: 1/8, 1/4, 3/8, 1/2 (or integer percent 5..95)\n"
     "threshold = 1/4\n";
 
 // ---- nn::fs host filesystem imports (all in totk-pc-recomp REACH_IMPORTS / HOST_FS) ----
@@ -74,7 +75,6 @@ namespace nn::fs {
 // ---- Runtime state (.bss) ----
 static uintptr_t g_main_base         = 0;
 static uintptr_t g_stamina_pane      = 0;
-static uintptr_t g_charge_color_anim = 0;
 static uintptr_t g_scale_x_off       = kPaneScaleXOff;
 static float     g_ding_threshold    = kDefaultDingThreshold;
 static bool      g_sd_mounted        = false;
@@ -233,11 +233,6 @@ static inline void UpdateStaminaVisuals() {
         PlayRumble(kRumbleName, 0.0f, 1.5f);
     }
 
-    // Yellow/gold tint via Pa_StaminaGauge_00's built-in "ChargeColor" animator
-    if (g_charge_color_anim) {
-        CallVTable0(g_charge_color_anim, g_pulse_frames > 0 ? kAnimSetMaxVtblOff : kAnimSetZeroVtblOff);
-    }
-
     // Double-beat scale pulse on Pa_StaminaGauge_00's root pane
     if (g_stamina_pane) {
         float scale = 1.0f;
@@ -253,6 +248,20 @@ static inline void UpdateStaminaVisuals() {
     }
 }
 
+extern "C" void ApplyYellowTintCallback(InlineFloatCtx* ctx) {
+    if (g_pulse_frames <= 0) {
+        return;
+    }
+    uintptr_t gauge = static_cast<uintptr_t>(ctx->x[19]);
+    if (!gauge) {
+        return;
+    }
+    uintptr_t anim = *reinterpret_cast<const uintptr_t*>(gauge + kGaugeChargeColorOff);
+    if (anim) {
+        CallVTable0(anim, kAnimSetMaxVtblOff);
+    }
+}
+
 extern "C" void CaptureStaminaGaugeCallback(InlineFloatCtx* ctx) {
     uintptr_t hud = static_cast<uintptr_t>(ctx->x[20]);
     if (!hud) {
@@ -262,8 +271,6 @@ extern "C" void CaptureStaminaGaugeCallback(InlineFloatCtx* ctx) {
     if (!gauge) {
         return;
     }
-
-    g_charge_color_anim = *reinterpret_cast<const uintptr_t*>(gauge + kGaugeChargeColorOff);
 
     uintptr_t layout = *reinterpret_cast<const uintptr_t*>(gauge + kGaugeLayoutOff);
     if (!layout) {
@@ -317,7 +324,7 @@ static inline void PollConfigFile() {
         return;
     }
 
-    char buf[256];
+    char buf[1024];
     unsigned long bytes_read = 0;
     uint32_t rc = nn::fs::ReadFile(&bytes_read, fh, 0, buf, sizeof(buf) - 1);
     nn::fs::CloseFile(fh);
@@ -549,7 +556,7 @@ extern "C" void stamina_warning_init() {
     WriteStubAndTrampoline(pool_rw, pool_rx, 0, site0, kExpectedOriginalWord,
                            reinterpret_cast<uintptr_t>(&StaminaWarningCallback));
 
-    // Hook 1: Capture Pa_StaminaGauge_00* (root pane + ChargeColor animator) at main+0xba78a8
+    // Hook 1: Capture Pa_StaminaGauge_00* (root pane) at main+0xba78a8
     bool install_gauge_hook = (*reinterpret_cast<const uint32_t*>(main_base + kGaugeHookSiteOffset) == kExpectedGaugeWord);
     uintptr_t site1 = main_base + kGaugeHookSiteOffset;
     if (install_gauge_hook) {
@@ -557,10 +564,31 @@ extern "C" void stamina_warning_init() {
                                reinterpret_cast<uintptr_t>(&CaptureStaminaGaugeCallback));
     }
 
+    // Hook 2 & 3: Re-apply yellow ChargeColor tint on UI thread right after Pa_StaminaGauge_00::calc resets it
+    bool install_tint1 = (*reinterpret_cast<const uint32_t*>(main_base + kTintHook1Offset) == kExpectedTint1Word);
+    uintptr_t site2 = main_base + kTintHook1Offset;
+    if (install_tint1) {
+        WriteStubAndTrampoline(pool_rw, pool_rx, 32, site2, kExpectedTint1Word,
+                               reinterpret_cast<uintptr_t>(&ApplyYellowTintCallback));
+    }
+
+    bool install_tint2 = (*reinterpret_cast<const uint32_t*>(main_base + kTintHook2Offset) == kExpectedTint2Word);
+    uintptr_t site3 = main_base + kTintHook2Offset;
+    if (install_tint2) {
+        WriteStubAndTrampoline(pool_rw, pool_rx, 48, site3, kExpectedTint2Word,
+                               reinterpret_cast<uintptr_t>(&ApplyYellowTintCallback));
+    }
+
     svcUnmapProcessMemory(pool_rw_u, proc_handle, pool_page, 0x1000ULL);
 
     PatchSite(proc_handle, site0, pool_rx + 0 * 4);
     if (install_gauge_hook) {
         PatchSite(proc_handle, site1, pool_rx + 16 * 4);
+    }
+    if (install_tint1) {
+        PatchSite(proc_handle, site2, pool_rx + 32 * 4);
+    }
+    if (install_tint2) {
+        PatchSite(proc_handle, site3, pool_rx + 48 * 4);
     }
 }
