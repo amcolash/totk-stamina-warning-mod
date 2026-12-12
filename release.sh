@@ -18,8 +18,8 @@ fi
 if [[ $# -ge 1 ]]; then
   VERSION="$1"
 else
-  git fetch --tags --quiet
-  LATEST_TAG="$(git tag --sort=-v:refname | head -n1 || true)"
+  git fetch --tags --force
+  LATEST_TAG="$(git tag --sort=-v:refname | sed -n '1p')"
   if [[ -z "$LATEST_TAG" ]]; then
     VERSION="v1.0"
   elif [[ "$LATEST_TAG" =~ ^v?([0-9]+)\.([0-9]+)(\.[0-9]+)?$ ]]; then
