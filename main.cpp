@@ -17,8 +17,13 @@ static constexpr uintptr_t kRumblePlayOff        = 0x02b6bb6c; // RumbleModule::
 
 // Player struct offsets
 static constexpr uintptr_t kOffFlagsAd8          = 0x0ad8;     // bits 16..19 (0xF0000): swim sub-states
-static constexpr uintptr_t kOffFlagsAe4          = 0x0ae4;     // bit 1 (0x2): airborne (gliding / midair)
+static constexpr uintptr_t kOffFlagsAe4          = 0x0ae4;     // bit 1 (0x2): airborne
 static constexpr uintptr_t kOffFlagsAe8          = 0x0ae8;     // bit 4 (0x10): swimming; bits 14..15 (0xC000): climbing
+static constexpr uintptr_t kPlayerActorOff       = 0x0018;     // PlayerActor*
+static constexpr uintptr_t kActorCompTableOff    = 0x0228;     // component table
+static constexpr uintptr_t kCompASHolderOff      = 0x0040;     // AS holder
+static constexpr uintptr_t kOffActionIdx0        = 0x0b64;     // current action slot 0
+static constexpr uintptr_t kOffActionIdx1        = 0x0b68;     // current action slot 1 (ParasailGlide / ParaEquipOn)
 static constexpr uintptr_t kOffStaminaNormal     = 0x13ec;     // float, 1000.0f per wheel
 static constexpr uintptr_t kOffStaminaExtra      = 0x13f0;     // float, yellow extra stamina
 
@@ -528,6 +533,37 @@ static inline void PollConfigFile() {
     }
 }
 
+static bool IsGlidingAction(uintptr_t player) {
+    uintptr_t actor = *reinterpret_cast<const uintptr_t*>(player + kPlayerActorOff);
+    if (!actor) return false;
+    uintptr_t comp = *reinterpret_cast<const uintptr_t*>(actor + kActorCompTableOff);
+    if (!comp) return false;
+    uintptr_t holder = *reinterpret_cast<const uintptr_t*>(comp + kCompASHolderOff);
+    if (!holder) return false;
+    uintptr_t p24 = *reinterpret_cast<const uintptr_t*>(holder + 0x18);
+    if (!p24) return false;
+    uintptr_t as_list = *reinterpret_cast<const uintptr_t*>(p24 + 0x18);
+    if (!as_list) return false;
+
+    int32_t count = *reinterpret_cast<const int32_t*>(as_list + 0x18);
+    uintptr_t arr = *reinterpret_cast<const uintptr_t*>(as_list + 0x20);
+    if (!arr || count <= 0) return false;
+
+    const uintptr_t slot_offs[2] = { kOffActionIdx0, kOffActionIdx1 };
+    for (uintptr_t off : slot_offs) {
+        int32_t idx = *reinterpret_cast<const int32_t*>(player + off);
+        if (idx >= 0 && idx < count) {
+            uintptr_t entry = *reinterpret_cast<const uintptr_t*>(arr + static_cast<uintptr_t>(idx) * 0x48);
+            if (!entry) continue;
+            const char* name = *reinterpret_cast<const char* const*>(entry + 0x10);
+            if (name && (StartsWith(name, "Parasail") || StartsWith(name, "ParaEquipOn"))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 extern "C" void StaminaWarningCallback(InlineFloatCtx* ctx) {
     UpdateStaminaVisuals();
     PollConfigFile();
@@ -553,12 +589,12 @@ extern "C" void StaminaWarningCallback(InlineFloatCtx* ctx) {
 
     // Unsafe stamina-drain states:
     //   Swimming:    f_ae8 bit 4 (0x10) or f_ad8 bits 16..19 (0xF0000)
-    //   Gliding/Air: f_ae4 bit 1 (0x2, airborne — gliding & midair bow; ground sprinting has ae4=0x1)
+    //   Gliding:     f_ae4 bit 1 (0x2, airborne) AND current action is Parasail* / ParaEquipOn
     //   Climbing:    f_ae8 bits 14..15 (0xC000)
     bool is_swimming = ((f_ae8 & 0x00000010u) != 0) || ((f_ad8 & 0x000F0000u) != 0);
-    bool is_airborne = (f_ae4 & 0x00000002u) != 0;
+    bool is_gliding  = ((f_ae4 & 0x00000002u) != 0) && IsGlidingAction(player);
     bool is_climbing = (f_ae8 & 0x0000C000u) != 0;
-    bool is_unsafe   = is_swimming || is_airborne || is_climbing;
+    bool is_unsafe   = is_swimming || is_gliding || is_climbing;
 
     if (total > 0.0f && total <= threshold) {
         if (is_unsafe && !g_dinged) {
