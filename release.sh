@@ -18,6 +18,7 @@ fi
 if [[ $# -ge 1 ]]; then
   VERSION="$1"
 else
+  git fetch --tags --quiet
   LATEST_TAG="$(git tag --sort=-v:refname | head -n1 || true)"
   if [[ -z "$LATEST_TAG" ]]; then
     VERSION="v1.0"
